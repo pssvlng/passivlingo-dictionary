@@ -32,5 +32,34 @@ class LanguageError(Error):
     """
 
 
-class InvalidQueryError(Error):
-    """The combination of arguments given to a query method is not valid."""
+class InvalidQueryError(Error, ValueError):
+    """An argument given to a query method is not valid.
+
+    Raised by :meth:`Synset.relations()
+    <passivlingo_dictionary.core.Synset.relations>` for an unknown relation
+    name. It derives from :class:`ValueError` as well as :class:`Error`, so
+    code that catches the plain :class:`ValueError` raised before version
+    2.1.0 is unaffected.
+    """
+
+
+class UnsupportedOperationWarning(Error, UserWarning):
+    """The selected backend cannot perform the requested operation.
+
+    Issued as a *warning*, not raised, when a cross-lingual method such as
+    :meth:`Synset.translate() <passivlingo_dictionary.core.Synset.translate>`
+    is called on the ``nltk`` backend, which has no Interlingual Index. The
+    method still returns an empty result, so code written for either backend
+    keeps running; the warning is what distinguishes "this backend cannot
+    answer" from "this concept has no counterpart", for which no warning is
+    issued.
+
+    To have it raised instead, use Python's standard warning filter::
+
+        warnings.filterwarnings(
+            'error', category=passivlingo_dictionary.UnsupportedOperationWarning)
+
+    It derives from :class:`Error` as well as :class:`UserWarning`, so once
+    raised it is caught by ``except passivlingo_dictionary.Error`` like every
+    other failure this package reports.
+    """

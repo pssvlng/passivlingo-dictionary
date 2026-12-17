@@ -12,7 +12,8 @@ NLTK 3.8.1, spaCy 3.7.2) with the hybrid lexicons installed.
 Outputs, in order: Table 1 (API divergence between wn and NLTK); Figure 1
 (backend unification); the relationship to wn's own API (§1.1, §2.3); the
 lexicon inventory reported in footnote 1; the §5
-construction-provenance metadata audit; and the §4 software measurements.
+construction-provenance metadata audit; the §4 speed and storage comparison;
+and the §4 software measurements.
 """
 import os
 import subprocess
@@ -177,6 +178,99 @@ def section3_wn_compatibility():
 
 
 
+def section4_performance():
+    rule("SECTION 4 - Speed and storage, English (timings depend on the machine)")
+    import random
+    import warnings
+    import wn
+    import wn.morphy
+    from nltk.corpus import wordnet as nwn
+    import passivlingo_dictionary as pld
+
+    print(f"  passivlingo_dictionary {pld.__version__} "
+          f"from {Path(pld.__file__).parent}")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        native = wn.Wordnet("ewn:2020")
+        native_morphy = wn.Wordnet("ewn:2020", lemmatizer=wn.morphy.morphy)
+        omw = pld.Wordnet(backend="omw", lang="en")
+        nltk_backend = pld.Wordnet(backend="nltk", lang="en")
+        nwn.ensure_loaded()
+
+        # 1,000 random single-word English lemmas, and 50 forms that are not
+        # in the lexicon (lemma + "s"), so that lookup falls back to
+        # lemmatisation.
+        lemmas = sorted({w.lemma().lower() for w in native.words()
+                         if w.lemma().isalpha()})
+        random.seed(42)
+        sample = random.sample(lemmas, 1000)
+        unlisted = [w + "s" for w in sample if not w.endswith("s")][:50]
+
+        def lookup(find, words):
+            return lambda: sum(len(find(w)) for w in words)
+
+        def navigate(find, names):
+            def run():
+                n = 0
+                for w in sample:
+                    for s in find(w):
+                        names(s)
+                        s.definition()
+                        n += len(s.hypernyms())
+                return n
+            return run
+
+        tasks = {
+            "lookup": (lookup(native.synsets, sample),
+                       lookup(omw.synsets, sample),
+                       lookup(nwn.synsets, sample),
+                       lookup(nltk_backend.synsets, sample), len(sample)),
+            "lookup + lemmas, gloss, hypernyms": (
+                navigate(native.synsets, lambda s: s.lemmas()),
+                navigate(omw.synsets, lambda s: s.lemmas()),
+                navigate(nwn.synsets, lambda s: s.lemma_names()),
+                navigate(nltk_backend.synsets, lambda s: s.lemmas()),
+                len(sample)),
+            "form not in lexicon (lemmatised)": (
+                lookup(native_morphy.synsets, unlisted),
+                lookup(omw.synsets, unlisted),
+                lookup(nwn.synsets, unlisted),
+                lookup(nltk_backend.synsets, unlisted), len(unlisted)),
+        }
+        print(f"\n  {'ms per word, best of 3':34} {'wn':>9} {'omw':>9} "
+              f"{'NLTK':>9} {'nltk':>9}")
+        print(f"  {'':34} {'(direct)':>9} {'backend':>9} "
+              f"{'(direct)':>9} {'backend':>9}")
+        for task, (*runs, n_words) in tasks.items():
+            cells = []
+            for run in runs:
+                run()  # warm-up: loads models and fills caches
+                best = min(_timed(run) for _ in range(3))
+                cells.append(f"{1000 * best / n_words:9.2f}")
+            print(f"  {task:34} {' '.join(cells)}")
+        print("  (wn direct uses its morphy lemmatiser for the last row; "
+              "the library uses spaCy)")
+
+    db = Path(wn.config.data_directory) / "wn.db"
+    print(f"\n  storage  wn database, {len(wn.lexicons())} lexicons: "
+          f"{db.stat().st_size / 1e6:.0f} MB")
+    nltk_dir = Path(str(nwn.root))
+    if nltk_dir.is_dir():
+        size = sum(f.stat().st_size for f in nltk_dir.rglob("*") if f.is_file())
+        print(f"           NLTK wordnet corpus: {size / 1e6:.0f} MB")
+    package = Path(pld.__file__).parent
+    size = sum(f.stat().st_size for f in package.rglob("*.py"))
+    print(f"           passivlingo_dictionary source: {size / 1e3:.0f} kB "
+          f"(it stores no lexicon data of its own)")
+
+
+def _timed(run):
+    import time
+    start = time.perf_counter()
+    run()
+    return time.perf_counter() - start
+
+
 def software_measurements():
     rule("SECTION 4 - Software measurements")
     for name in ["core.py", "exceptions.py", "__init__.py"]:
@@ -199,5 +293,6 @@ if __name__ == "__main__":
     section3_wn_compatibility()
     table_lexicon_inventory()
     section5_metadata_audit()
+    section4_performance()
     software_measurements()
     print("\nDone.")

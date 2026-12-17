@@ -43,8 +43,12 @@ Differences to be aware of
 ------------------------------
 
 - passivlingo-dictionary adds ``antonyms()`` and ``entailments()`` as
-  direct methods; in ``wn`` these are reached via the generic
-  ``relations("antonym")`` / ``relations("entails")`` interface.
+  direct methods. In ``wn``, entailment is reached via the generic
+  ``Synset.relations("entails")`` interface, and antonymy only through
+  senses, via ``Sense.relations("antonym")``, because WordNet defines it
+  between senses rather than synsets. passivlingo-dictionary offers both
+  levels: ``Synset.antonyms()`` combines the antonyms of the member senses,
+  and ``Sense.antonyms()`` returns the sense pairs (see :doc:`relations`).
 - :meth:`passivlingo_dictionary.core.Synset.descriptions` (multilingual
   glosses in one call) has no direct ``wn`` equivalent; the closest ``wn``
   approach is calling ``translate()`` once per target language and reading

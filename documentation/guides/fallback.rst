@@ -58,6 +58,11 @@ lemmatized match:
     >>> words[0].source  # doctest: +SKIP
     'machine_translation'
 
+A machine-translated word belongs to no synset, so it carries no lexical
+information beyond the translation itself: ``synsets()``, ``senses()`` and
+``forms()`` return empty lists, ``translate()`` returns an empty dictionary,
+and ``pos`` is ``None``. Its ``lang`` is the language it was translated into.
+
 Without a configured ``translator``, a query with no wordnet or lemmatized
 match simply returns an empty list — it never raises.
 

@@ -13,3 +13,4 @@ catches every library-specific failure.
 .. autoclass:: BackendError
 .. autoclass:: LanguageError
 .. autoclass:: InvalidQueryError
+.. autoclass:: UnsupportedOperationWarning

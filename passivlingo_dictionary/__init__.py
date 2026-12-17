@@ -33,13 +33,14 @@ from passivlingo_dictionary.exceptions import (
     Error,
     InvalidQueryError,
     LanguageError,
+    UnsupportedOperationWarning,
 )
 from passivlingo_dictionary.translationProviders.TranslationProvider import (
     TranslationProvider,
 )
 
 #: Keep in step with the version declared in setup.py.
-__version__ = '2.0.1'
+__version__ = '2.1.0'
 
 __all__ = (
     '__version__',
@@ -56,6 +57,7 @@ __all__ = (
     'BackendError',
     'LanguageError',
     'InvalidQueryError',
+    'UnsupportedOperationWarning',
 )
 
 

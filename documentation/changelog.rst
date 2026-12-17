@@ -1,6 +1,73 @@
 Changelog
 ===========
 
+2.1.0
+-------
+
+Added
+^^^^^^^
+
+- :class:`~passivlingo_dictionary.exceptions.UnsupportedOperationWarning`,
+  issued when
+  :meth:`~passivlingo_dictionary.core.Synset.translate` or
+  :meth:`~passivlingo_dictionary.core.Synset.definitions` is called on the
+  ``nltk`` backend, which has no Interlingual Index. These methods return the
+  same empty results as before; the warning makes it possible to tell a
+  backend that cannot answer from a concept with no counterpart. Callers who
+  prefer an exception can escalate it with :func:`warnings.filterwarnings`
+  (:doc:`guides/interlingual`).
+
+- :meth:`~passivlingo_dictionary.core.Sense.antonyms`, returning the senses
+  that are antonyms of a sense. Antonymy links senses, not synsets, so this
+  records which word is the opposite of which; ``Synset.antonyms()`` returns
+  the union over member senses and loses that pairing
+  (:doc:`guides/relations`).
+
+- Taxonomy and similarity methods on
+  :class:`~passivlingo_dictionary.core.Synset`: ``hypernym_paths()``,
+  ``min_depth()``, ``max_depth()``, ``lowest_common_hypernyms()``,
+  ``path_similarity()`` and ``wup_similarity()``. They pass through to ``wn``
+  or NLTK. Paths have ``wn``'s shape on both backends, and two synsets that
+  no hypernym path connects give ``None`` (:doc:`guides/relations`).
+
+Changed
+^^^^^^^^^
+
+- :meth:`~passivlingo_dictionary.core.Synset.relations` raises
+  :class:`~passivlingo_dictionary.exceptions.InvalidQueryError` for an unknown
+  relation name, instead of a plain :class:`ValueError`. The class now also
+  derives from :class:`ValueError`, so existing ``except ValueError`` clauses
+  keep working.
+
+Fixed
+^^^^^^^
+
+- Machine-translated words no longer raise :class:`AttributeError` from
+  ``lang``, ``pos``, ``forms()``, ``senses()`` and ``translate()``. ``lang`` is
+  the target language, ``pos`` is ``None``, and the methods return empty
+  results. ``synsets()`` returns an empty list, where it previously returned a
+  placeholder that failed when used (:doc:`guides/fallback`).
+
+- On the ``nltk`` backend, ``Synset.antonyms()`` listed a synset twice when
+  two member senses had antonyms in it (``large.a.01`` returned
+  ``small.a.01`` twice). Each synset is now listed once, as on the ``omw``
+  backend. The legacy ``Dictionary`` interface is unchanged.
+
+- On the ``nltk`` backend configured with a language NLTK's multilingual
+  corpus does not include, such as German, relation methods
+  (``hypernyms()``, ``hyponyms()``, ...) and queries without ``pos`` raised
+  NLTK's own ``WordNetError``, which ``except passivlingo_dictionary.Error``
+  did not catch, and ``descriptions()`` raised
+  :class:`~passivlingo_dictionary.exceptions.BackendError`. Such a language now
+  has no word forms, as when the corpus is not installed: the relations and
+  queries return their English results, and ``descriptions()`` gives an empty
+  list for that language.
+
+- A lookup with no direct match loaded the spaCy model again on every call,
+  which took about half a second. The default lemmatizer is now created once
+  per language and kept, so an inflected form such as ``houses`` is found in
+  milliseconds. Results are unchanged.
+
 2.0.1
 -------
 

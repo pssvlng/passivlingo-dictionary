@@ -72,8 +72,10 @@ happy.definitions(lang="de fr")    # {'de': '...', 'fr': '...'}
 ```
 
 Cross-lingual operations require the `omw` backend and the target language's
-lexicon to be installed. They return empty results on the `nltk` backend,
-which has no Interlingual Index.
+lexicon to be installed. The `nltk` backend has no Interlingual Index: there
+`translate()` and `definitions()` return empty results and issue an
+`UnsupportedOperationWarning`, while `descriptions()` returns the word forms in
+NLTK's own multilingual corpus, where that is installed.
 
 ## Provenance
 

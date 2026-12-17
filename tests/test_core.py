@@ -11,12 +11,19 @@ known word/relation fixtures already proven in tests/test_wrappers.py and
 tests/test_search_chains.py.
 """
 import dataclasses
+import warnings
 
 import pytest
 
 import passivlingo_dictionary as pld
 from passivlingo_dictionary.core import RelationCounts, Sense, Synset, Word, Wordnet
-from passivlingo_dictionary.exceptions import BackendError, LanguageError
+from passivlingo_dictionary.exceptions import (
+    BackendError,
+    Error,
+    InvalidQueryError,
+    LanguageError,
+    UnsupportedOperationWarning,
+)
 from passivlingo_dictionary.Dictionary import Dictionary
 from passivlingo_dictionary.models.SearchParam import SearchParam
 
@@ -141,6 +148,45 @@ class TestWordnetWords:
         assert words[0].backend == 'nltk'
 
 
+@skip_without_lexicon('hyfr')
+@skip_without_lexicon('hyde')
+class TestMachineTranslatedWord:
+    """A machine-translated word belongs to no synset. Every accessor must
+    say so with an empty value; most previously raised AttributeError from a
+    placeholder synset."""
+
+    @staticmethod
+    def _word(backend='omw', configured='de', **query):
+        # A lemmatizer that finds nothing: these tests need the fallback, not
+        # lemmatization, and the default lemmatizer needs a spaCy model for
+        # the query language, which CI installs only for English.
+        wordnet = Wordnet(backend=backend, lang=configured,
+                          translator=_FakeTranslator(), lemmatizer=lambda form: [])
+        word, = wordnet.words('zzznotarealword', **query)
+        assert word.source == 'machine_translation'
+        return word
+
+    @pytest.mark.parametrize('backend, configured', [('omw', 'de'), ('nltk', 'fr')])
+    def test_carries_no_lexical_information(self, backend, configured):
+        word = self._word(backend, configured)
+        assert word.lemma() == f'zzznotarealword-{configured}'
+        assert word.backend == backend
+        assert word.pos is None
+        assert word.synsets() == []
+        assert word.senses() == []
+        assert word.forms() == []
+        assert word.translate() == {}
+
+    def test_lang_is_the_first_configured_language(self):
+        assert self._word(configured='de fr').lang == 'de'
+
+    def test_lang_is_the_explicitly_requested_language(self):
+        assert self._word(configured='de fr', lang='fr').lang == 'fr'
+
+    def test_lang_is_reported_in_canonical_form(self):
+        assert self._word(configured='deu').lang == 'de'
+
+
 class TestWordnetSenses:
     def test_basic_lookup(self):
         wordnet = Wordnet(lang='de')
@@ -209,6 +255,12 @@ class TestSynsetRelations:
         synset = wordnet.synsets('vehicle', pos='n')[0]
         with pytest.raises(ValueError, match='Unknown relation'):
             synset.relations('not-a-relation')
+
+    def test_unknown_relation_is_a_library_error(self):
+        synset = Wordnet(lang='en').synsets('vehicle', pos='n')[0]
+        with pytest.raises(InvalidQueryError, match='Unknown relation') as caught:
+            synset.relations('hypernym', 'not-a-relation')
+        assert isinstance(caught.value, Error)
 
     def test_nltk_backend_hypernyms(self):
         wordnet = Wordnet(backend='nltk')
@@ -445,6 +497,75 @@ class TestSynsetDefinitions:
         assert synset.definitions() == {}
 
 
+class TestUnsupportedOperationWarning:
+    """On the NLTK backend, which has no ILI, cross-lingual methods return
+    empty results. The warning tells that apart from a concept that has no
+    counterpart, without changing what is returned."""
+
+    @staticmethod
+    def _nltk_synset():
+        return Wordnet(backend='nltk').synsets('house', pos='n')[0]
+
+    @pytest.mark.parametrize('method, expected', [('translate', []), ('definitions', {})])
+    @pytest.mark.parametrize('lang', [None, 'fr', 'de fr'])
+    def test_nltk_backend_warns_and_still_returns_empty(self, method, expected, lang):
+        synset = self._nltk_synset()
+        with pytest.warns(UnsupportedOperationWarning) as caught:
+            assert getattr(synset, method)(lang=lang) == expected
+        assert len(caught) == 1
+        assert str(caught[0].message).startswith(f'{method}() is not supported')
+
+    def test_word_and_sense_translate_warn_and_keep_their_results(self):
+        word = Wordnet(backend='nltk').words('house', pos='n')[0]
+        with pytest.warns(UnsupportedOperationWarning):
+            assert word.senses()[0].translate() == []
+        with pytest.warns(UnsupportedOperationWarning):
+            assert list(word.translate().values()) == [[]]
+
+    @pytest.mark.parametrize('call', [
+        lambda synset: synset.translate(),
+        lambda synset: synset.definitions(),
+        lambda synset: synset.senses()[0].translate(),
+        lambda synset: synset.words()[0].translate(),
+    ])
+    def test_warning_points_at_the_calling_code(self, call):
+        with pytest.warns(UnsupportedOperationWarning) as caught:
+            call(self._nltk_synset())
+        assert caught[0].filename == __file__
+
+    @pytest.mark.parametrize('method', ['translate', 'definitions'])
+    def test_warning_can_be_escalated_to_a_library_error(self, method):
+        synset = self._nltk_synset()
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', UnsupportedOperationWarning)
+            with pytest.raises(Error):
+                getattr(synset, method)()
+
+    def test_nltk_descriptions_do_not_warn(self):
+        synset = self._nltk_synset()
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', UnsupportedOperationWarning)
+            assert synset.descriptions()['en'] == ['house']
+
+    def test_omw_synset_without_ili_does_not_warn(self):
+        synset = Synset(Wordnet(lang='de')._wrapper, _NoIliSynset())
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', UnsupportedOperationWarning)
+            assert synset.translate(lang='de') == []
+            assert synset.definitions(lang='de') == {}
+
+    def test_omw_backend_does_not_warn(self):
+        synset = Wordnet(lang='en').synsets('house', pos='n')[0]
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', UnsupportedOperationWarning)
+            assert synset.translate(lang='en')
+            assert synset.definitions(lang='en')
+
+    def test_is_public(self):
+        assert pld.UnsupportedOperationWarning is UnsupportedOperationWarning
+        assert 'UnsupportedOperationWarning' in pld.__all__
+
+
 class TestSynsetDescriptions:
     def test_defaults_to_configured_languages(self):
         wordnet = Wordnet(lang='de fr')
@@ -476,6 +597,164 @@ class TestSynsetDescriptions:
         synset = wordnet.synsets('house', pos='n')[0]
         with pytest.raises(LanguageError):
             synset.descriptions(lang='not-a-lang')
+
+
+class TestAntonymy:
+    """Antonymy links senses, not synsets. Synset.antonyms() is the union
+    over member senses; Sense.antonyms() keeps the pairs. The synset
+    {big, large} is the standard case: big-little and large-small."""
+
+    @staticmethod
+    def _big(backend):
+        lang = 'en' if backend == 'omw' else None
+        return Wordnet(backend=backend, lang=lang).synsets('big', pos='a')[0]
+
+    @staticmethod
+    def _pairs(synset):
+        return {
+            sense.word().lemma(): sorted(a.word().lemma() for a in sense.antonyms())
+            for sense in synset.senses()
+        }
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_sense_antonyms_keep_the_pairs(self, backend):
+        assert self._pairs(self._big(backend)) == {'big': ['little'], 'large': ['small']}
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_sense_antonyms_belong_to_the_antonym_synset(self, backend):
+        synset = self._big(backend)
+        antonym_synsets = {
+            a.synset().id for sense in synset.senses() for a in sense.antonyms()
+        }
+        assert antonym_synsets == {s.id for s in synset.antonyms()}
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_synset_antonyms_list_each_synset_once(self, backend):
+        # The nltk backend previously returned small.a.01 twice here.
+        antonyms = self._big(backend).antonyms()
+        assert len(antonyms) == 1
+        assert sorted(antonyms[0].lemmas()) == ['little', 'small']
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_relations_agree_with_antonyms(self, backend):
+        synset = self._big(backend)
+        assert synset.relations('antonym')['antonym'] == synset.antonyms()
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_relation_count_counts_sense_links(self, backend):
+        synset = self._big(backend)
+        assert synset.relation_counts().antonym == 2
+        assert len(synset.antonyms()) == 1
+
+    @skip_without_lexicon('hyde')
+    def test_sense_antonyms_list_a_duplicated_relation_once(self):
+        # The German hybrid lexicon records this sense's antonym relation
+        # twice, to the same target sense.
+        gross = Wordnet(lang='de').synsets('groß', pos='a', lang='de')[0]
+        sense = next(s for s in gross.senses() if s.word().lemma() == 'groß')
+        assert [a.word().lemma() for a in sense.antonyms()] == ['minderwertig']
+
+    def test_sense_without_antonym_returns_empty_list(self):
+        vehicle = Wordnet(lang='en').synsets('vehicle', pos='n')[0]
+        assert all(sense.antonyms() == [] for sense in vehicle.senses())
+
+
+class TestTaxonomy:
+    """Taxonomy and similarity pass through to the backend library. For dog
+    and cat both backends give the same values, so the tests run on each."""
+
+    @staticmethod
+    def _first(backend, word, pos):
+        return Wordnet(backend=backend, lang='en').synsets(word, pos=pos)[0]
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_depths(self, backend):
+        dog = self._first(backend, 'dog', 'n')
+        assert (dog.min_depth(), dog.max_depth()) == (8, 13)
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_hypernym_paths_run_from_a_direct_hypernym_to_the_root(self, backend):
+        dog = self._first(backend, 'dog', 'n')
+        paths = dog.hypernym_paths()
+        assert sorted(len(path) for path in paths) == [dog.min_depth(), dog.max_depth()]
+        assert {path[0] for path in paths} == set(dog.hypernyms())
+        assert all(path[-1].lemmas() == ['entity'] for path in paths)
+        assert all(dog not in path for path in paths)
+        assert all(s.backend == backend for path in paths for s in path)
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_root_and_adjective_have_no_paths(self, backend):
+        entity = self._first(backend, 'entity', 'n')
+        assert entity.hypernym_paths() == []
+        assert entity.min_depth() == 0
+        assert self._first(backend, 'big', 'a').hypernym_paths() == []
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_lowest_common_hypernyms(self, backend):
+        dog, cat = self._first(backend, 'dog', 'n'), self._first(backend, 'cat', 'n')
+        assert [s.lemmas()[0] for s in dog.lowest_common_hypernyms(cat)] == ['carnivore']
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_similarities(self, backend):
+        dog, cat = self._first(backend, 'dog', 'n'), self._first(backend, 'cat', 'n')
+        assert dog.path_similarity(cat) == pytest.approx(0.2)
+        assert dog.wup_similarity(cat) == pytest.approx(6 / 7)
+        assert dog.path_similarity(dog) == pytest.approx(1.0)
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_unconnected_verbs_give_none(self, backend):
+        run, eat = self._first(backend, 'run', 'v'), self._first(backend, 'eat', 'v')
+        assert run.lowest_common_hypernyms(eat) == []
+        assert run.path_similarity(eat) is None
+        assert run.wup_similarity(eat) is None
+
+    @pytest.mark.parametrize('backend', ['omw', 'nltk'])
+    def test_different_parts_of_speech_give_none(self, backend):
+        dog, run = self._first(backend, 'dog', 'n'), self._first(backend, 'run', 'v')
+        assert dog.lowest_common_hypernyms(run) == []
+        assert dog.path_similarity(run) is None
+        assert dog.wup_similarity(run) is None
+
+    @pytest.mark.parametrize('method', [
+        'lowest_common_hypernyms', 'path_similarity', 'wup_similarity'])
+    def test_other_backend_or_non_synset_raises(self, method):
+        dog = self._first('omw', 'dog', 'n')
+        with pytest.raises(InvalidQueryError):
+            getattr(dog, method)(self._first('nltk', 'cat', 'n'))
+        with pytest.raises(InvalidQueryError):
+            getattr(dog, method)('cat')
+
+    @skip_without_lexicon('hyde')
+    def test_translated_synset(self):
+        haus = self._first('omw', 'house', 'n').translate(lang='de')[0]
+        paths = haus.hypernym_paths()
+        assert paths and haus.min_depth() == min(len(path) for path in paths)
+        assert all(s.lang == 'de' for path in paths for s in path)
+
+
+class TestLemmatizerCache:
+    def test_default_lemmatizer_is_created_once_per_language(self, monkeypatch):
+        from passivlingo_dictionary import core
+        from passivlingo_dictionary.helpers.FactoryMethods import FactoryMethods
+
+        real = FactoryMethods.getLemmatizer
+        calls = []
+
+        def counting(cls, lang):
+            calls.append(lang)
+            return real(lang)
+
+        core._default_lemmatizer.cache_clear()
+        monkeypatch.setattr(FactoryMethods, 'getLemmatizer', classmethod(counting))
+        try:
+            wordnet = Wordnet(lang='en')
+            # Neither inflected form is in the lexicon, so both fall back to
+            # lemmatization.
+            assert wordnet.words('houses')[0].source == 'lemmatized'
+            assert wordnet.words('cats')[0].source == 'lemmatized'
+            assert calls == ['en']
+        finally:
+            core._default_lemmatizer.cache_clear()
 
 
 class TestSynsetRelationCounts:
@@ -676,3 +955,20 @@ class TestErrorHandlingRegressions:
         assert 'conveyance' in [s.lemmas()[0] for s in synset.hypernyms()]
         descriptions = synset.descriptions()
         assert descriptions['en']  # English is always available
+
+    def test_nltk_relations_work_with_a_language_nltk_lacks(self):
+        """NLTK's multilingual corpus has no German, and NLTK reports that
+        with its own WordNetError. Every relation call resolves the related
+        synsets' word forms in each configured language, so that error
+        escaped from hypernyms() and the other relations, outside the
+        library's exception hierarchy."""
+        synset = Wordnet(backend='nltk', lang='de').synsets('house', pos='n')[0]
+        assert 'building' in [s.lemmas()[0] for s in synset.hypernyms()]
+        assert synset.relations()['hypernym'] == synset.hypernyms()
+
+    def test_nltk_language_it_lacks_yields_no_forms_rather_than_an_error(self):
+        wordnet = Wordnet(backend='nltk', lang='de')
+        assert 'house.n.01' in [s.id for s in wordnet.synsets('house')]
+        descriptions = wordnet.synsets('house', pos='n')[0].descriptions()
+        assert descriptions['en'] == ['house']
+        assert isinstance(descriptions['de'], list)

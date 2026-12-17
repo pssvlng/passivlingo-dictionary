@@ -262,6 +262,37 @@ Requirements
 
 Cross-lingual lookup requires the ``omw`` backend (the default) and the
 target language's lexicon to be downloaded locally — see :doc:`../setup`.
-It always returns an empty result on the ``nltk`` backend, which has no ILI
-concept (see :doc:`../faq`). No network access is required; ILI resolution
-is entirely local.
+No network access is required; ILI resolution is entirely local.
+
+The ``nltk`` backend has no ILI concept (see :doc:`../faq`). There
+``translate()`` and ``definitions()`` return an empty result and issue an
+:class:`~passivlingo_dictionary.exceptions.UnsupportedOperationWarning`, so
+that a backend that cannot answer is distinguishable from a concept with no
+counterpart:
+
+.. doctest::
+
+    >>> import warnings
+    >>> house = pld.Wordnet(backend="nltk").synsets("house", pos="n")[0]
+    >>> with warnings.catch_warnings(record=True) as caught:
+    ...     warnings.simplefilter("always")
+    ...     house.translate()
+    []
+    >>> print(caught[0].message)
+    translate() is not supported by the 'nltk' backend, which has no Interlingual Index; returning an empty result
+
+To have it raised as an error instead, use Python's standard warning filter:
+
+.. doctest::
+
+    >>> with warnings.catch_warnings():
+    ...     warnings.filterwarnings("error", category=pld.UnsupportedOperationWarning)
+    ...     try:
+    ...         house.translate()
+    ...     except pld.Error as error:
+    ...         print(type(error).__name__)
+    UnsupportedOperationWarning
+
+``descriptions()`` is the exception: on the ``nltk`` backend it returns the
+word forms held in NLTK's own multilingual corpus, where that is installed,
+and issues no warning.

@@ -1,4 +1,5 @@
 from nltk.corpus import wordnet as wn
+from nltk.corpus.reader.wordnet import WordNetError
 from passivlingo_dictionary.models.Word import Word
 import copy
 from passivlingo_dictionary.models.LinguisticCounter import LinguisticCounter
@@ -183,13 +184,18 @@ class NltkWordNetWrapper(WordNetWrapper):
         filterlist = ['GAP!', 'PSEUDOGAP!']
         try:
             lemmas = pSynset.lemmas(lang=plang)
-        except LookupError:
+        except (LookupError, WordNetError):
             # NLTK serves non-English lemmas from its Open Multilingual
             # Wordnet corpus, which is an optional download (and is named
             # differently across NLTK releases: 'omw-1.4', 'omw-2.0'). When it
             # is absent, this backend simply has no translations to offer, so
             # report none rather than failing the whole lookup - English-only
             # operation is a supported configuration.
+            #
+            # WordNetError covers a language that corpus does not include,
+            # such as German: likewise no translations rather than a failure.
+            # This method runs for every related synset, so letting it raise
+            # broke hypernyms() and the other relations as well.
             return result
         for lemma in lemmas:
             if lemma.name() not in filterlist:
@@ -232,12 +238,15 @@ class NltkWordNetWrapper(WordNetWrapper):
         releases ('omw-1.4', 'omw-2.0'). When it is absent there are simply no
         synsets to return for that language, so report none rather than
         failing the whole query - English-only operation is supported.
+
+        A language the corpus does not include, such as German, raises
+        WordNetError rather than LookupError, and is treated the same way.
         """
         try:
             if pos is None:
                 return wn.synsets(woi, lang=lang)
             return wn.synsets(woi, lang=lang, pos=pos)
-        except LookupError:
+        except (LookupError, WordNetError):
             return []
 
     def isValidWordKey(self, wordkey):

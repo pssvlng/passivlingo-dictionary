@@ -17,10 +17,12 @@ and an ``nltk`` backend (NLTK's WordNet corpus). They are not equivalent:
 - The ``nltk`` backend's WordNet corpus is fundamentally the (English-only)
   Princeton WordNet; NLTK's separate ``omw`` add-on package provides some
   additional languages, but with materially thinner data and no ILI
-  concept — :meth:`~passivlingo_dictionary.core.Synset.translate` always
-  returns an empty list on this backend, and
-  :meth:`~passivlingo_dictionary.core.Synset.descriptions` relies on a
-  different code path (see
+  concept — :meth:`~passivlingo_dictionary.core.Synset.translate` and
+  :meth:`~passivlingo_dictionary.core.Synset.definitions` always return an
+  empty result on this backend, with an
+  :class:`~passivlingo_dictionary.exceptions.UnsupportedOperationWarning`,
+  while :meth:`~passivlingo_dictionary.core.Synset.descriptions` returns the
+  word forms NLTK's add-on provides, through a different code path (see
   :meth:`~passivlingo_dictionary.wrappers.NltkWordNetWrapper.NltkWordNetWrapper.getLanguageStr`).
 
 If your use case is genuinely multilingual, use ``omw`` (the default). Use
@@ -81,9 +83,12 @@ Does :meth:`Synset.translate` require an internet connection?
 
 No. Cross-lingual lookup via :meth:`~passivlingo_dictionary.core.Synset.translate`
 is entirely local: it resolves the shared Interlingual Index identifier
-against whatever lexicons you've downloaded (see :doc:`setup`). It returns
-an empty list if the target language's lexicon isn't downloaded, or if the
-synset has no ILI (as is always the case on the ``nltk`` backend).
+against whatever lexicons you've downloaded (see :doc:`setup`). It raises
+:class:`~passivlingo_dictionary.exceptions.BackendError` if the target
+language's lexicon isn't downloaded, and returns an empty list if the synset
+has no ILI. On the ``nltk`` backend, where no synset has one, the empty list
+comes with an
+:class:`~passivlingo_dictionary.exceptions.UnsupportedOperationWarning`.
 
 Machine translation (:doc:`guides/fallback`) is the only feature that makes
 a network call, and only when you've explicitly configured a

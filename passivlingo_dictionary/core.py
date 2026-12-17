@@ -25,16 +25,25 @@ paths.
 """
 from __future__ import annotations
 
+import sys
+import warnings
 from dataclasses import dataclass
-from functools import wraps
+from functools import lru_cache, wraps
 from typing import Callable, Dict, List, Optional, Sequence, Union
+
+import wn
+import wn.similarity
 
 from passivlingo_dictionary.exceptions import (
     BackendError,
     Error as PassivlingoError,
+    InvalidQueryError,
     LanguageError,
+    UnsupportedOperationWarning,
 )
 from passivlingo_dictionary.helpers.Constants import (
+    NLTK_TO_OWN_LANGMAP,
+    NLTK_TO_OWN_LANGMAP_EXCLUSIONS,
     VALID_WORDNET_LANGS,
     VALID_WORDNET_LANGS_OWN,
     WORDNET_IDENTIFIER_NLTK,
@@ -45,6 +54,7 @@ from passivlingo_dictionary.translationProviders.TranslationProvider import (
     TranslationProvider,
 )
 from passivlingo_dictionary.wrappers.NltkWordNetWrapper import NltkWordNetWrapper
+from passivlingo_dictionary.wrappers.OwnSynsetWrapper import OwnSynsetWrapper
 from passivlingo_dictionary.wrappers.OwnWordNetWrapper import OwnWordNetWrapper
 from passivlingo_dictionary.wrappers.WordNetWrapper import WordNetWrapper
 
@@ -60,6 +70,11 @@ LemmatizeFunction = Callable[[str], List[str]]
 @dataclass(frozen=True)
 class RelationCounts:
     """An immutable snapshot of how many related synsets a synset has.
+
+    ``antonym`` is the exception: antonymy links senses, not synsets, so it
+    counts the antonym links of the member senses. It can therefore exceed
+    ``len(synset.antonyms())`` when two members have antonyms in the same
+    synset, as *big* and *large* do.
 
     Example:
 
@@ -95,6 +110,26 @@ def _normalize_lang(lang: Union[str, Sequence[str], None]) -> Optional[str]:
     else:
         parts = list(lang)
     return ','.join(parts) if parts else None
+
+
+def _canonical_lang(code: str) -> str:
+    """Map a three-letter NLTK-style code (``'deu'``) to the two-letter form
+    this API reports (``'de'``); any other code is returned unchanged."""
+    return (
+        NLTK_TO_OWN_LANGMAP.get(code)
+        or NLTK_TO_OWN_LANGMAP_EXCLUSIONS.get(code)
+        or code
+    )
+
+
+@lru_cache(maxsize=None)
+def _default_lemmatizer(lang: str):
+    """Return the default lemmatizer for *lang*, created once and then kept.
+
+    Creating one loads a spaCy model, which takes about half a second. A
+    lookup that finds no direct match falls back to lemmatization, so without
+    this cache every such lookup paid that cost again."""
+    return FactoryMethods.getLemmatizer(lang)
 
 
 #: Public backend name -> internal wordnet-identifier constant. The 'own'
@@ -165,6 +200,28 @@ def _is_backend_error(exc: BaseException) -> bool:
                 return True
             traceback = traceback.tb_next
     return False
+
+
+def _warn_no_ili(method: str) -> None:
+    """Warn that a cross-lingual *method* was called on the ``nltk`` backend,
+    which has no Interlingual Index to resolve it against.
+
+    The warning is attributed to the first caller outside this module. The
+    cross-lingual methods call one another and are wrapped by a decorator, so
+    a fixed ``stacklevel`` would point into this file instead of at the code
+    that needs to change.
+    """
+    stacklevel = 2
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_globals.get('__name__') == __name__:
+        frame = frame.f_back
+        stacklevel += 1
+    warnings.warn(
+        f"{method}() is not supported by the 'nltk' backend, which has no "
+        f"Interlingual Index; returning an empty result",
+        UnsupportedOperationWarning,
+        stacklevel=stacklevel,
+    )
 
 
 class Synset:
@@ -252,7 +309,10 @@ class Synset:
 
         The synset's own language is included when it falls within the
         requested set. Languages whose counterpart carries no gloss are
-        omitted, and the result is empty on a backend without an ILI.
+        omitted. The ``nltk`` backend has no ILI: there the result is always
+        empty, and an
+        :class:`~passivlingo_dictionary.exceptions.UnsupportedOperationWarning`
+        is issued.
 
         Example:
 
@@ -260,6 +320,10 @@ class Synset:
             >>> synset.definitions(lang="de")
             {'de': 'sich freuen oder Freude zeigen oder von Freude oder Vergnügen geprägt sein'}
         """
+        if self.backend == 'nltk':
+            _warn_no_ili('definitions')
+            return {}
+
         result = {}
         for translated in self.translate(lang=lang):
             definition = translated.definition()
@@ -300,7 +364,20 @@ class Synset:
     def _relation(self, name: str) -> List['Synset']:
         getter = getattr(self._wrapper, f'get{name.capitalize()}s')
         related_words = getter([self._raw])
-        return [self._resolve(word) for word in related_words]
+        related = [self._resolve(word) for word in related_words]
+        if name == 'antonym':
+            # Antonymy links senses, and two member senses can have antonyms
+            # in the same synset (big/little and large/small). The omw wrapper
+            # already lists each synset once; the nltk wrapper repeated it.
+            # Deduplicate here, in order, so both backends agree, leaving the
+            # wrapper - which the legacy Dictionary interface also uses -
+            # unchanged.
+            unique = []
+            for synset in related:
+                if synset not in unique:
+                    unique.append(synset)
+            related = unique
+        return related
 
     def _resolve(self, word) -> 'Synset':
         """Turn a legacy Word DTO (as returned by the wrapper relation
@@ -332,7 +409,16 @@ class Synset:
         return self._relation('meronym')
 
     def antonyms(self) -> List['Synset']:
-        """Return synsets with the opposite meaning of this synset.
+        """Return the synsets that contain an antonym of any of this synset's
+        member senses.
+
+        In WordNet and WN-LMF antonymy is a lexical relation: it links senses,
+        not synsets. This method is a convenience that takes the union over
+        the member senses and lists each resulting synset once. That loses the
+        pairing when several members have antonyms of their own: the synset
+        {*big*, *large*} returns {*little*, *small*}, although the pairs are
+        *big*–*little* and *large*–*small*. Use :meth:`Sense.antonyms` for the
+        pairs themselves.
 
         Example:
 
@@ -358,12 +444,144 @@ class Synset:
         (``antonym``, ``hypernym``, ``hyponym``, ``holonym``, ``meronym``,
         ``entailment``). With one or more relation names, restricts the
         result to those relations.
+
+        Raises:
+            InvalidQueryError: if a relation name is not one of these.
         """
         selected = names or _RELATION_METHODS
         unknown = set(selected) - set(_RELATION_METHODS)
         if unknown:
-            raise ValueError(f'Unknown relation(s): {", ".join(sorted(unknown))}')
+            raise InvalidQueryError(f'Unknown relation(s): {", ".join(sorted(unknown))}')
         return {name: self._relation(name) for name in selected}
+
+    # Taxonomy and similarity. These pass through to the backend library,
+    # wn.Synset or NLTK's Synset, so their values follow its definitions.
+    # Only the shapes are aligned: paths run from the nearest hypernym to the
+    # root, as in wn, and an unconnected pair gives None on both backends.
+
+    def _native(self):
+        """The backend library's own synset object."""
+        if _backend_name(self._wrapper) == 'nltk':
+            return self._raw
+        # OwnSynsetWrapper keeps the wn.Synset private; reading it here leaves
+        # the wrapper, which the legacy interface also uses, unchanged.
+        return self._raw._OwnSynsetWrapper__synset
+
+    def _from_native(self, native) -> 'Synset':
+        if _backend_name(self._wrapper) == 'nltk':
+            return Synset(self._wrapper, native)
+        return Synset(self._wrapper, OwnSynsetWrapper(self._raw.lang, native))
+
+    def _native_other(self, other: 'Synset'):
+        if not isinstance(other, Synset) or other.backend != self.backend:
+            raise InvalidQueryError(
+                'can only compare with a synset from the same backend')
+        return other._native()
+
+    def hypernym_paths(self) -> List[List['Synset']]:
+        """Return each path of hypernyms from this synset up to a root.
+
+        Each path starts with a direct hypernym and ends at a root, and does
+        not include this synset, as in :mod:`wn`. Instance hypernyms count as
+        hypernyms here. A synset with no hypernyms, such as a root or an
+        adjective, has no paths.
+
+        Example:
+
+            >>> dog = Wordnet().synsets("dog", pos="n")[0]
+            >>> sorted(len(path) for path in dog.hypernym_paths())
+            [8, 13]
+        """
+        native = self._native()
+        if _backend_name(self._wrapper) == 'nltk':
+            # NLTK lists each path from the root down to the synset itself.
+            paths = [list(reversed(path))[1:] for path in native.hypernym_paths()]
+        else:
+            paths = native.hypernym_paths()
+        return [[self._from_native(s) for s in path] for path in paths if path]
+
+    def min_depth(self) -> int:
+        """Return the length of the shortest hypernym path to a root.
+
+        Example:
+
+            >>> Wordnet().synsets("dog", pos="n")[0].min_depth()
+            8
+        """
+        return self._native().min_depth()
+
+    def max_depth(self) -> int:
+        """Return the length of the longest hypernym path to a root."""
+        return self._native().max_depth()
+
+    def lowest_common_hypernyms(self, other: 'Synset') -> List['Synset']:
+        """Return the most specific synsets that are hypernyms of both this
+        synset and *other*, or an empty list if they share none.
+
+        Raises:
+            InvalidQueryError: if *other* comes from a different backend.
+
+        Example:
+
+            >>> dog, cat = (Wordnet().synsets(w, pos="n")[0] for w in ("dog", "cat"))
+            >>> [s.lemmas()[0] for s in dog.lowest_common_hypernyms(cat)]
+            ['carnivore']
+        """
+        other_native = self._native_other(other)
+        found = self._native().lowest_common_hypernyms(other_native)
+        return [self._from_native(s) for s in found]
+
+    def path_similarity(self, other: 'Synset') -> Optional[float]:
+        """Return the path similarity to *other*: 1 / (1 + the number of
+        hypernym links on the shortest path between them).
+
+        Returns ``None`` if no hypernym path connects the two, for instance
+        when their parts of speech differ.
+
+        Raises:
+            InvalidQueryError: if *other* comes from a different backend.
+
+        Example:
+
+            >>> dog, cat = (Wordnet().synsets(w, pos="n")[0] for w in ("dog", "cat"))
+            >>> dog.path_similarity(cat)
+            0.2
+        """
+        other_native = self._native_other(other)
+        if _backend_name(self._wrapper) == 'nltk':
+            return self._native().path_similarity(other_native, simulate_root=False)
+        try:
+            score = wn.similarity.path(self._native(), other_native)
+        except wn.Error:
+            return None
+        # wn reports an unconnected pair as 0.0; a real path never scores 0.
+        return score or None
+
+    def wup_similarity(self, other: 'Synset') -> Optional[float]:
+        """Return the Wu-Palmer similarity to *other*, which compares the
+        depth of their lowest common hypernym with their own depths.
+
+        Returns ``None`` if the two share no hypernym. The score is computed
+        by the backend library, and NLTK's implementation differs from
+        :mod:`wn`'s in edge cases: a synset compared with itself scores 1.0
+        in :mod:`wn` but can score less in NLTK.
+
+        Raises:
+            InvalidQueryError: if *other* comes from a different backend.
+
+        Example:
+
+            >>> dog, cat = (Wordnet().synsets(w, pos="n")[0] for w in ("dog", "cat"))
+            >>> round(dog.wup_similarity(cat), 3)
+            0.857
+        """
+        other_native = self._native_other(other)
+        if _backend_name(self._wrapper) == 'nltk':
+            return self._native().wup_similarity(other_native, simulate_root=False)
+        try:
+            return wn.similarity.wup(self._native(), other_native)
+        except wn.Error:
+            return None
 
     @_wrap_language_errors
     def translate(
@@ -383,7 +601,10 @@ class Synset:
         Each language yields at most one synset, since the ILI identifies one
         concept per lexicon, so a single-language request returns a list of
         one. Languages with no counterpart are omitted rather than yielding a
-        placeholder, and the list is empty on a backend without an ILI.
+        placeholder. The ``nltk`` backend has no ILI: there the list is always
+        empty, and an
+        :class:`~passivlingo_dictionary.exceptions.UnsupportedOperationWarning`
+        is issued to distinguish this from a concept with no counterpart.
 
         The result includes this synset itself, under its own language: the
         operation resolves an ILI across lexicons, and the source lexicon is
@@ -400,6 +621,9 @@ class Synset:
             >>> sorted(s.lang for s in synset.translate(lang="de fr"))
             ['de', 'fr']
         """
+        if self.backend == 'nltk':
+            _warn_no_ili('translate')
+            return []
         if not self.ili:
             return []
 
@@ -545,6 +769,51 @@ class Sense:
             return []
         return [ex.replace('"', '') for ex in self._raw.examples()]
 
+    def antonyms(self) -> List['Sense']:
+        """Return the senses that are antonyms of this sense.
+
+        Antonymy is a lexical relation in WordNet and WN-LMF: it holds between
+        senses, so it records which word is the opposite of which. Where
+        :meth:`Synset.antonyms` gives the synsets containing an antonym of any
+        member, this gives the pairs. Each antonym is listed once, even where
+        the lexicon records the same relation twice, as some do.
+
+        Example:
+
+            >>> big = Wordnet(lang="en").synsets("big", pos="a")[0]
+            >>> [(s.word().lemma(), [a.word().lemma() for a in s.antonyms()])
+            ...  for s in big.senses()]
+            [('big', ['little']), ('large', ['small'])]
+        """
+        nltk = _backend_name(self._wrapper) == 'nltk'
+        # An NLTK Lemma is that backend's sense.
+        related = self._raw.antonyms() if nltk else self._raw.get_related('antonym')
+
+        # Some lexicons record the same antonym relation twice - the hybrid
+        # wordnets do so for thousands of senses. List each antonym once, in
+        # the order the lexicon gives.
+        unique, seen = [], set()
+        for raw in related:
+            key = (raw.synset().name(), raw.name()) if nltk else raw.id
+            if key not in seen:
+                seen.add(key)
+                unique.append(raw)
+
+        if nltk:
+            return [
+                Sense(self._wrapper, lemma, Synset(self._wrapper, lemma.synset()))
+                for lemma in unique
+            ]
+        lang = self.synset().lang
+        return [
+            Sense(
+                self._wrapper,
+                raw,
+                Synset(self._wrapper, OwnSynsetWrapper(lang, raw.synset())),
+            )
+            for raw in unique
+        ]
+
     @_wrap_language_errors
     def translate(
         self, lang: Union[str, Sequence[str], None] = None
@@ -568,18 +837,22 @@ class Word:
     :meth:`Wordnet.words`, :meth:`Synset.words`, or :meth:`Sense.word`.
     """
 
-    __slots__ = ('_wrapper', '_synset', '_lemma', 'source')
+    __slots__ = ('_wrapper', '_synset', '_lemma', '_lang', 'source')
 
     def __init__(
         self,
         wrapper: WordNetWrapper,
-        synset: Synset,
+        synset: Optional[Synset],
         lemma: str,
         source: str = 'wordnet',
+        lang: Optional[str] = None,
     ):
         self._wrapper = wrapper
+        # None for a machine-translated word, which belongs to no synset. Its
+        # language cannot then be read from the synset, so it is held here.
         self._synset = synset
         self._lemma = lemma
+        self._lang = lang
         #: Which *retrieval step* produced this result: ``'wordnet'`` (direct
         #: lexical match), ``'lemmatized'`` (matched only after lemmatising the
         #: query form), or ``'machine_translation'`` (no wordnet entry was
@@ -604,13 +877,15 @@ class Word:
 
     @property
     def lang(self) -> str:
-        """The BCP-47-style language code of this word."""
-        return self._synset.lang
+        """The BCP-47-style language code of this word. For a
+        machine-translated word, the language it was translated into."""
+        return self._lang if self._synset is None else self._synset.lang
 
     @property
-    def pos(self) -> str:
-        """The single-letter part-of-speech code."""
-        return self._synset.pos
+    def pos(self) -> Optional[str]:
+        """The single-letter part-of-speech code, or ``None`` for a
+        machine-translated word, whose part of speech is unknown."""
+        return None if self._synset is None else self._synset.pos
 
     def lemma(self) -> str:
         """Return the canonical form of this word.
@@ -623,15 +898,25 @@ class Word:
         return self._lemma
 
     def forms(self) -> List[str]:
-        """Return alternate forms (synonyms within the synset) of this word."""
+        """Return alternate forms (synonyms within the synset) of this word.
+
+        Empty for a machine-translated word, which belongs to no synset."""
+        if self._synset is None:
+            return []
         return self._wrapper.getSynonyms(self._synset._raw, self._lemma)
 
     def synsets(self) -> List[Synset]:
-        """Return the synset(s) this word belongs to."""
-        return [self._synset]
+        """Return the synset(s) this word belongs to.
+
+        Empty for a machine-translated word, which belongs to no synset."""
+        return [] if self._synset is None else [self._synset]
 
     def senses(self) -> List[Sense]:
-        """Return the senses of this word."""
+        """Return the senses of this word.
+
+        Empty for a machine-translated word, which belongs to no synset."""
+        if self._synset is None:
+            return []
         return [s for s in self._synset.senses() if s.word().lemma() == self._lemma]
 
     @_wrap_language_errors
@@ -720,7 +1005,7 @@ class Wordnet:
         if self._lemmatizer is not None:
             return self._lemmatizer(form)
         resolved_lang = lang or 'en'
-        return FactoryMethods.getLemmatizer(resolved_lang).lemmatize(form)
+        return _default_lemmatizer(resolved_lang).lemmatize(form)
 
     def _machine_translate(self, form: str, lang: Optional[str]) -> Optional[Word]:
         if self._translator is None:
@@ -729,8 +1014,13 @@ class Wordnet:
         translation = self._translator.translate(None, target_lang, form)
         if not translation:
             return None
-        placeholder_synset = Synset(self._wrapper, None)
-        return Word(self._wrapper, placeholder_synset, translation, source='machine_translation')
+        return Word(
+            self._wrapper,
+            None,
+            translation,
+            source='machine_translation',
+            lang=_canonical_lang(target_lang),
+        )
 
     @_wrap_language_errors
     def synsets(
